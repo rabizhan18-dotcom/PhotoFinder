@@ -21,6 +21,8 @@ import os
 import queue
 import re
 import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -34,8 +36,9 @@ try:
 except ImportError:
     HAS_PIL = False
 
-APP_VERSION = "1.2"
-USER_AGENT = f"PhotoFinder/{APP_VERSION} (personal media downloader; python-urllib)"
+APP_VERSION = "1.3"
+# Вікімедія просить вказувати в User-Agent контакт програми: https://w.wiki/CX6
+USER_AGENT = f"PhotoFinder/{APP_VERSION} (https://github.com/rabizhan18-dotcom/PhotoFinder) python-urllib"
 TIMEOUT = 30
 SETTINGS_PATH = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PhotoFinder", "settings.json")
 
@@ -127,9 +130,54 @@ def fmt_duration(sec) -> str:
 
 # ---------------------------------------------------------------- мережа
 
+# Вікімедія обмежує частоту запитів (HTTP 429). Тому скачування з її серверів іде
+# рівномірно (не частіше ніж раз на PACE_SECONDS), а після 429/503 програма чекає
+# стільки, скільки просить сервер (Retry-After), і повторює спробу.
+PACE_SECONDS = {"upload.wikimedia.org": 1.5, "commons.wikimedia.org": 0.5}
+RETRY_STATUS = {429, 503}
+_pace_lock = threading.Lock()
+_last_hit = {}
+
+
+def _pace(url: str):
+    host = urllib.parse.urlparse(url).hostname or ""
+    gap = PACE_SECONDS.get(host)
+    if not gap:
+        return
+    with _pace_lock:
+        wait = _last_hit.get(host, 0) + gap - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _last_hit[host] = time.monotonic()
+
+
+def _retry_wait(err, attempt: int) -> float:
+    ra = err.headers.get("Retry-After") if getattr(err, "headers", None) else None
+    try:
+        return min(max(float(ra), 1.0), 120.0)
+    except (TypeError, ValueError):
+        return min(10.0 * 2 ** attempt, 120.0)
+
+
+def _open(url: str, tries: int, max_wait: float = 120.0):
+    """urlopen з рівномірним темпом і повторами після 429/503."""
+    for attempt in range(tries):
+        _pace(url)
+        try:
+            return urllib.request.urlopen(
+                urllib.request.Request(url, headers={"User-Agent": USER_AGENT}), timeout=TIMEOUT)
+        except urllib.error.HTTPError as e:
+            if e.code not in RETRY_STATUS or attempt == tries - 1:
+                raise
+            wait = _retry_wait(e, attempt)
+            if wait > max_wait:
+                raise
+            time.sleep(wait)
+
+
 def http_get(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+    # прев'ю й пошук: кілька коротких повторів, щоб вікно програми не «зависало»
+    with _open(url, tries=3, max_wait=10) as resp:
         return resp.read()
 
 
@@ -139,9 +187,8 @@ def http_json(url: str) -> dict:
 
 def http_download(url: str, path: str, progress=None) -> int:
     """Скачує файл частинами (для великих відео), повертає кількість байтів."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     done = 0
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp, open(path, "wb") as f:
+    with _open(url, tries=6) as resp, open(path, "wb") as f:
         total = int(resp.headers.get("Content-Length") or 0)
         while True:
             chunk = resp.read(256 * 1024)
